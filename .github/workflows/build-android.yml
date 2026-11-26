@@ -36,6 +36,19 @@ jobs:
             Pop-Location
           }
 
+      - name: Ensure Config Assets Exist
+        shell: pwsh
+        run: |
+          foreach ($f in @("gameConfig.json", "keybinds.json")) {
+            if (-not (Test-Path $f)) {
+              if (Test-Path "build/PackageFiles/$f") {
+                Copy-Item "build/PackageFiles/$f" $f
+              } else {
+                Set-Content -Path $f -Value "{}" -Encoding UTF8
+              }
+            }
+          }
+
       - name: Build & Publish Android APK
         run: dotnet publish Android/TSC.Android.csproj -c Release -p:TSCBackend=Android -o ./output
 

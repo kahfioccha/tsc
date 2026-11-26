@@ -21,14 +21,23 @@ namespace TSC;
 public sealed class MainActivity : AndroidGameActivity
 {
     private const int StoragePermissionRequestCode = 8205;
+    private const int RequestOpenDocumentCode = 8206;
+    private const int RequestCreateDocumentCode = 8207;
+
+    internal static MainActivity? Current { get; private set; }
+
     private Game1? _game;
     private AlertDialog? _storagePermissionDialog;
     private bool _startupStarted;
     private bool _waitingForAllFilesAccess;
     private AndroidBackInvokedCallback? _backInvokedCallback;
+    private Action<string?>? _pendingOpenCallback;
+    private Action<string?>? _pendingSaveCallback;
+    private Android.Net.Uri? _pendingSaveUri;
 
     protected override void OnCreate(Bundle? savedInstanceState)
     {
+        Current = this;
         base.OnCreate(savedInstanceState);
         Window?.AddFlags(WindowManagerFlags.KeepScreenOn);
         ApplyImmersiveMode();
@@ -75,6 +84,9 @@ public sealed class MainActivity : AndroidGameActivity
 
     protected override void OnDestroy()
     {
+        if (ReferenceEquals(Current, this))
+            Current = null;
+
         if (_backInvokedCallback is not null && Build.VERSION.SdkInt >= BuildVersionCodes.Tiramisu)
         {
             OnBackInvokedDispatcher.UnregisterOnBackInvokedCallback(_backInvokedCallback);
@@ -83,6 +95,161 @@ public sealed class MainActivity : AndroidGameActivity
         }
 
         base.OnDestroy();
+    }
+
+    internal void RequestPickFile(string[] mimeTypes, Action<string?> onCompleted)
+    {
+        _pendingOpenCallback = onCompleted;
+        RunOnUiThread(() =>
+        {
+            try
+            {
+                var intent = new Intent(Intent.ActionOpenDocument);
+                intent.AddCategory(Intent.CategoryOpenable);
+                intent.SetType("*/*");
+                if (mimeTypes.Length > 0)
+                    intent.PutExtra(Intent.ExtraMimeTypes, mimeTypes);
+                StartActivityForResult(intent, RequestOpenDocumentCode);
+            }
+            catch (Exception ex)
+            {
+                Program.LogRuntime($"ANDROID_OPEN_PICKER_FAILED {ex.Message}");
+                _pendingOpenCallback = null;
+                onCompleted(null);
+            }
+        });
+    }
+
+    internal void RequestPickSaveFile(string mimeType, string suggestedFileName, Action<string?> onCompleted)
+    {
+        _pendingSaveCallback = onCompleted;
+        _pendingSaveUri = null;
+        RunOnUiThread(() =>
+        {
+            try
+            {
+                var intent = new Intent(Intent.ActionCreateDocument);
+                intent.AddCategory(Intent.CategoryOpenable);
+                intent.SetType(string.IsNullOrWhiteSpace(mimeType) ? "*/*" : mimeType);
+                intent.PutExtra(Intent.ExtraTitle, suggestedFileName);
+                StartActivityForResult(intent, RequestCreateDocumentCode);
+            }
+            catch (Exception ex)
+            {
+                Program.LogRuntime($"ANDROID_SAVE_PICKER_FAILED {ex.Message}");
+                _pendingSaveCallback = null;
+                onCompleted(null);
+            }
+        });
+    }
+
+    internal void CommitTempFileToPendingSave(string localTempPath)
+    {
+        try
+        {
+            if (_pendingSaveUri is not null && ContentResolver is not null && File.Exists(localTempPath))
+            {
+                using var input = File.OpenRead(localTempPath);
+                using var output = ContentResolver.OpenOutputStream(_pendingSaveUri, "w");
+                if (output is not null)
+                    input.CopyTo(output);
+            }
+        }
+        catch (Exception ex)
+        {
+            Program.LogRuntime($"ANDROID_SAVE_COMMIT_FAILED {ex.Message}");
+        }
+        finally
+        {
+            _pendingSaveUri = null;
+            try { if (File.Exists(localTempPath)) File.Delete(localTempPath); } catch { }
+        }
+    }
+
+    protected override void OnActivityResult(int requestCode, Result resultCode, Intent? data)
+    {
+        base.OnActivityResult(requestCode, resultCode, data);
+
+        if (requestCode == RequestOpenDocumentCode)
+        {
+            var callback = _pendingOpenCallback;
+            _pendingOpenCallback = null;
+            if (callback is null)
+                return;
+
+            if (resultCode != Result.Ok || data?.Data is null || ContentResolver is null)
+            {
+                callback(null);
+                return;
+            }
+
+            try
+            {
+                var fileName = ResolveDisplayName(data.Data) ?? ("picked_" + Guid.NewGuid().ToString("N")[..8]);
+                var tmpDir = Path.Combine(AndroidStorage.GameRoot, "_picker_in");
+                Directory.CreateDirectory(tmpDir);
+                var localPath = Path.Combine(tmpDir, fileName);
+
+                using var input = ContentResolver.OpenInputStream(data.Data);
+                if (input is null)
+                {
+                    callback(null);
+                    return;
+                }
+                using var output = new FileStream(localPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                input.CopyTo(output);
+                callback(localPath);
+            }
+            catch (Exception ex)
+            {
+                Program.LogRuntime($"ANDROID_OPEN_RESULT_FAILED {ex.Message}");
+                callback(null);
+            }
+            return;
+        }
+
+        if (requestCode == RequestCreateDocumentCode)
+        {
+            var callback = _pendingSaveCallback;
+            _pendingSaveCallback = null;
+            if (callback is null)
+                return;
+
+            if (resultCode != Result.Ok || data?.Data is null)
+            {
+                _pendingSaveUri = null;
+                callback(null);
+                return;
+            }
+
+            _pendingSaveUri = data.Data;
+            var fileName = ResolveDisplayName(data.Data) ?? ("export_" + Guid.NewGuid().ToString("N")[..8]);
+            var outDir = Path.Combine(AndroidStorage.GameRoot, "_picker_out");
+            Directory.CreateDirectory(outDir);
+            var localTempPath = Path.Combine(outDir, fileName);
+            callback(localTempPath);
+        }
+    }
+
+    private string? ResolveDisplayName(Android.Net.Uri uri)
+    {
+        try
+        {
+            using var cursor = ContentResolver?.Query(
+                uri, new[] { Android.Provider.OpenableColumns.DisplayName }, null, null, null);
+            if (cursor is not null && cursor.MoveToFirst())
+            {
+                var idx = cursor.GetColumnIndex(Android.Provider.OpenableColumns.DisplayName);
+                if (idx >= 0)
+                {
+                    var name = cursor.GetString(idx);
+                    if (!string.IsNullOrWhiteSpace(name))
+                        return Path.GetFileName(name);
+                }
+            }
+        }
+        catch { }
+        return Path.GetFileName(uri.LastPathSegment);
     }
 
     private void RegisterSystemBackCallback()
